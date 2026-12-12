@@ -1,49 +1,41 @@
 ---
 name: viagra
-description: Maintain project-local agent memory when the user asks to initialize, retrieve, record or organize it (项目记忆、决策记录、整理 .agents), invokes viagra (伟哥), or a development task produces a verified durable decision or reusable workflow worth preserving. Run relevant completion checks in projects that already have a memory-maintenance entry. A missing AGENTS.md/.agents directory, a repeated question or a routine Git commit alone is not a trigger.
+description: >-
+  Retrieve or maintain project-local agent memory when asked to initialize, look up, record, review or organize it (项目记忆、决策记录、排障经验、整理 .agents), or when the user invokes viagra (伟哥). In projects with an explicit maintenance entry, check relevant development changes for durable decisions, verified lessons and reusable workflows. Missing files, repeat questions and routine commits alone do not trigger enrollment.
 ---
 
 # viagra — 伟哥 · 项目记忆园丁
 
-通过可检索的项目指南、决策记录和已验证工作流，减少后续会话重新理解项目的成本。
+先确定这次任务允许对**项目记忆**做什么。编辑本 Skill 时只处理技能及配套资源，按[验证方法](references/validation.md)检查，不在技能仓库初始化记忆。
 
-## 范围与共同约束
+## 选择操作
 
-- 显式要求初始化时建立基础系统。开发中发现值得保留的知识时只补必要记录、维护指南和入口；仅缺少目录时不初始化。审查或修改本 Skill 时只处理技能及配套资源。
-- 先读取适用的项目指令，保留已有有效规则、语言和结构。根 `AGENTS.md` 不强制标题、英文大纲或字数；篇幅是软预算，有效规则与清晰导航优先。
-- 新增决策与经验需有证据、跨任务有价值且不能从代码或配置低成本直接获得；基础指南可保留必要导航和操作上下文。重复出现是候选信号，晋升条件见项目维护指南。
-- 每项知识有一个权威来源。入口和工作流可保留执行所必需的简短上下文，并链接该来源；可变配置以代码或配置为准，取舍理由以决策记录为准。
-- 不记录密钥、令牌或个人敏感数据；不自行提交、推送或改写 Git 历史。是否跟踪记忆文件沿用仓库约定。
-- 本 Skill 没有 hook 或后台监听器。提交后检查依赖宿主加载与代理已知事件；在已有维护入口的项目中按相关改动检查，全部未命中则静默继续。
-- `.agents/` 的发现能力因宿主而异。生成文件必须提供可访问的相对链接，不能依赖未来会话仍安装了本 Skill。
+先读适用的项目指令。用户限定只读、只检查或只改指定文件时，严格遵守范围。没有明确写入依据时默认 `read`。普通开发任务对代码的授权不等于允许接入记忆系统。
 
-## 任务开始：先检索再修改
+| 模式 | 何时使用 | 允许的记忆操作 |
+|---|---|---|
+| `read` | 查询、审查、自查是否需要补记、只调用技能名但意图不明 | [定向检索](references/retrieval.md)，报告冲突和断链，不写文件 |
+| `record` | 明确要求记录某项知识 | 查重后仅写该记录和必要导航。未接入时按[最小接入](references/bootstrap.md)处理，不开启自动维护 |
+| `maintain` | 适用项目指令明确要求维护，且本次开发改动相关 | 仅维护本次有依据的变化及关联链接。未接入时可提议接入，不创建入口、目录或记录 |
+| `init` | 明确要求初始化或开启维护 | 按[初始化](references/bootstrap.md)增量接入，保留已有规则和项目扩展 |
+| `cleanup` | 明确要求整理、修复或迁移 | 按[整理流程](references/cleanup.md)处理指定范围，保护未提交修改，迁移和删除需单独有依据 |
 
-读取根及目标目录的项目指南；已有记忆时，根据任务模块、路径和关键词检索索引与记录，只读相关内容。已被替代或归档的记录仅提供历史背景，沿替代链接找到当前决定。具体方法见 [检索流程](references/retrieval.md)。
+## 开发任务中的三个时点
 
-## 选择当前操作
+1. **开始前**：从适用的 `AGENTS.md` 进入 `.agents/notes/README.md`，按模块、路径和关键词选读记录。只检索不加载维护全文。只有 `implemented` 是已落地决定，沿替代链核对现行依据。
+2. **进行中**：留意真实取舍、已验证的排障方法和独立复用证据。先在本次上下文中收集，不把过程日志写进项目。
+3. **结束时**：仅在有写权限且命中保留条件时，按项目自己的维护指南增量写入。无变化不重写、不刷新日期。尽量在相关提交前检查，已知提交后的补记留在工作区。没有 hook 或后台监听，不假定宿主会再次加载此 Skill。
 
-只读取当前操作需要的参考文件；表中多项命中时共享检索结果，不重复扫描或写入。
+## 选择知识载体
 
-| 场景 | 操作与参考 |
-|---|---|
-| 用户明确要求初始化；已有知识需要最小补齐 | 按 [初始化与增量接入](references/bootstrap.md) 创建必要入口 |
-| 形成持久决策；用户要求记录；已有维护入口的任务完成或提交后检查 | 按 [决策维护](references/decisions.md) 查重、记录或建立替代关系 |
-| 重复问题可能成为常设规则；工作流已有成功复用证据 | 按 [规则与工作流晋升](references/workflows.md) 验证门槛后沉淀 |
-| 用户要求整理；发现过期内容、断链或入口阅读成本过高 | 按 [整理与兼容迁移](references/cleanup.md) 修复并保留历史 |
-| 修改本 Skill；用户要求验证系统效果 | 按 [验证方法](references/validation.md) 做结构检查与真实场景评估 |
+只读当前分支需要的参考。新知识须有证据、可跨任务复用，且不能从现有权威来源低成本获得。配置和实现以项目现状为准，历史取舍保留当时的理由。
 
-## 项目产物
+- 为什么做此选择 → [决策 ADR](references/decisions.md)，稳定路径 `adr-NNNN-topic.md`。
+- 什么症状、原因和解法已验证 → [经验 Lesson](references/lessons.md)，稳定路径 `lesson-NNNN-topic.md`。
+- 必须常驻的约束或已独立成功复用的步骤 → [规则与工作流](references/workflows.md)，分别放适用的 `AGENTS.md` 或 `.agents/skills/name/SKILL.md`。
 
-| 位置 | 保存内容 |
-|---|---|
-| 根或目录级 `AGENTS.md` | 适用的贡献规则、必要操作上下文与记忆入口 |
-| `.agents/notes/README.md` | 自包含维护指南、当前记录索引与工作流入口 |
-| `.agents/notes/adr-NNNN-topic.md` | 稳定 ID 的决策；状态放元数据，状态变化不移动文件 |
-| `.agents/skills/name/SKILL.md` | 可执行的项目工作流、必要参数、适用条件与依据链接 |
+生成项目使用[轻量索引](assets/memory-index.md)和[可移植维护指南](assets/memory-guide.md)。已有项目优先沿用其规范，旧版合一指南无需强制拆分。
 
-[可移植维护指南](assets/memory-guide.md)是生成项目指南的规范来源。初始化或晋升时读取它；已有项目日常维护先读项目自己的指南。
+## 写入后
 
-## 完成检查
-
-确认写入有真实依据，重复检查无内容变化，相关索引和链接有效，当前规则指向仍生效的决定。修正描述、代码链接可以原位更新；实质改变取舍时新增记录并保留旧理由。只报告实际变更与验证结果；工具不可用时说明未验证的部分。
+核对证据、重复项、相关索引、相对链接及现行规则目标。可用[只读检查器](scripts/check_memory.py)验证结构。仅报告实际变更和验证范围。禁止记录密钥、令牌和个人敏感数据，不自行提交、推送或改写历史，跟踪方式沿用仓库约定。

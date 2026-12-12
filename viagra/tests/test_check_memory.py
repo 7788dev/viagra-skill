@@ -172,6 +172,138 @@ class MemoryChecks(unittest.TestCase):
         self.write(".agents/notes/adr-0001-empty.md", "# Empty\n")
         self.assertIn("missing-metadata", self.codes(validate_project(self.root)))
 
+    def test_metadata_is_scoped_to_record_headers(self):
+        path = self.note()
+        ordinary = "# Plan\n\n## A\nStatus: stable\n\n## B\nStatus: stable\n"
+        self.write("AGENTS.md", ordinary + "\n[Index](.agents/notes/README.md)\n")
+        self.write(".agents/notes/other.md", "Status: stable\n" + ordinary)
+        path.write_text(path.read_text(encoding="utf-8") + "\nStatus: part of the discussion\n", encoding="utf-8")
+        self.assertFalse(validate_project(self.root, strict=True).issues)
+        path.write_text(path.read_text(encoding="utf-8").replace("ID:", "Status: proposed\nID:"), encoding="utf-8")
+        self.assertIn("duplicate-field", self.codes(validate_project(self.root)))
+
+    def test_examples_in_unrelated_notes_do_not_claim_an_identity(self):
+        self.write('.agents/notes/guide.md', (
+            '# Guide\nID: user-guide\nStatus: published\n\n## Sample\n'
+            '```markdown\nID: adr-1234\n```\n<!--\nID: lesson-1234\n-->\n'
+        ))
+        self.write('.agents/notes/other.md', 'Status: ok\nStatus: ok\n\n## Section\nID: lesson-0001\n')
+        report = validate_project(self.root, strict=True)
+        self.assertEqual(report.notes, 0)
+        self.assertFalse(report.issues, report.issues)
+
+    def test_modern_filename_must_match_identity(self):
+        self.note(filename="adr-0002-example.md")
+        self.assertIn("id-filename", self.codes(validate_project(self.root)))
+
+    def test_strict_checks_require_actual_body_content(self):
+        path = self.note()
+        metadata = path.read_text(encoding="utf-8").split("## Problem")[0]
+        for body in ("", "## Problem\n\n## Decision\n<!-- missing -->\n## Alternatives considered\n## Consequences\n"):
+            path.write_text(metadata + body, encoding="utf-8")
+            self.assertIn("missing-section", self.codes(validate_project(self.root, strict=True)))
+            self.assertFalse(validate_project(self.root).errors)
+
+    def test_nonempty_code_section_counts_but_example_headings_do_not(self):
+        path = self.note()
+        self.write('AGENTS.md', '[Notes](.agents/notes/README.md)\n')
+        text = path.read_text(encoding='utf-8').replace('A verified test choice.', '```text\nsetting = true\n```')
+        path.write_text(text, encoding='utf-8')
+        self.assertFalse(validate_project(self.root, strict=True).issues)
+        for changed in (text.replace('setting = true', ''), text.replace('## Decision\n\n```text', '```text\n## Decision')):
+            path.write_text(changed, encoding='utf-8')
+            self.assertIn('missing-section', self.codes(validate_project(self.root, strict=True)))
+
+    def test_pending_decision_is_not_a_successor(self):
+        self.note(status="superseded", extra="Superseded-by: [new](adr-0002-example.md)\n")
+        self.note("adr-0002", "accepted", extra="Supersedes: [old](adr-0001-example.md)\n")
+        self.assertEqual(self.codes(validate_project(self.root)), {"unimplemented-successor"})
+
+    def test_current_and_historical_links_in_agents(self):
+        self.note(status="superseded", extra="Superseded-by: [new](adr-0002-example.md)\n")
+        self.note("adr-0002", extra="Supersedes: [old](adr-0001-example.md)\n")
+        link = "[缓存窗口](.agents/notes/adr-0001-example.md)"
+        for prefix in ("Current: ", "缓存现行规则遵循"):
+            self.write("AGENTS.md", "[索引](.agents/notes/README.md)\n" + prefix + link)
+            self.assertEqual([i.code for i in validate_project(self.root).errors], ["stale-rule"])
+        self.write("AGENTS.md", "[索引](.agents/notes/README.md)\n历史依据 " + link)
+        self.assertFalse(validate_project(self.root).issues)
+        self.write("AGENTS.md", "[索引](.agents/notes/README.md)\n" + link)
+        self.assertEqual([(i.code, i.level) for i in validate_project(self.root).issues], [("stale-rule", "warning")])
+
+    def test_only_primary_index_links_cover_records(self):
+        self.note(status="superseded", extra="Superseded-by: [new](adr-0002-example.md)\n")
+        self.note("adr-0002", extra="Supersedes: [old](adr-0001-example.md)\n")
+        index = self.root / ".agents/notes/README.md"
+        lines = index.read_text(encoding="utf-8").splitlines()
+        lines[-2] = lines[-2][:-1] + "→ [current](adr-0002-example.md) |"
+        index.write_text("\n".join(lines), encoding="utf-8")
+        self.assertFalse(validate_project(self.root).issues)
+        lines[-1] = "\nIn prose: [current](adr-0002-example.md)"
+        index.write_text("\n".join(lines), encoding="utf-8")
+        self.assertEqual(self.codes(validate_project(self.root)), {"missing-index"})
+
+    def test_primary_column_ignores_scope_links_and_detects_duplicate_rows(self):
+        self.note()
+        self.note('adr-0002', status='proposed')
+        row = '| 缓存 | [关联](adr-0002-example.md) | implemented | [本条](adr-0001-example.md) |\n'
+        table = ('| 主题 | 范围 | 状态 | 记录 |\n|---|---|---|---|\n' + row +
+                 '| 更新 | src | proposed | [提案](adr-0002-example.md) |\n')
+        self.write('.agents/notes/README.md', table)
+        self.assertFalse(validate_project(self.root).issues)
+        self.write('.agents/notes/README.md', table + row)
+        self.assertEqual([i.code for i in validate_project(self.root).errors], ['duplicate-index'])
+
+    def test_strict_legacy_index_needs_entry_but_not_separate_guide(self):
+        self.note()
+        self.assertFalse(validate_project(self.root).issues)
+        self.assertEqual(self.codes(validate_project(self.root, strict=True)), {'missing-entry'})
+        self.write('AGENTS.md', '[Notes](.agents/notes/README.md)\n')
+        self.assertFalse(validate_project(self.root, strict=True).issues)
+
+    def test_schema_three_requires_reachable_navigation(self):
+        self.write(".agents/notes/README.md", "# Notes\n\nMemory-Schema: 3\n")
+        self.assertTrue({"missing-entry", "missing-guide"} <= self.codes(validate_project(self.root)))
+        self.write(".agents/notes/MAINTENANCE.md", "# Rules\n")
+        self.write(".agents/notes/README.md", "Memory-Schema: 3\n\n[Rules](MAINTENANCE.md)\n")
+        self.write("AGENTS.md", "# Unrelated rules\n")
+        self.assertIn("missing-entry", self.codes(validate_project(self.root)))
+        entry = self.write("src/AGENTS.md", "[Notes](../.agents/notes/README.md)\n")
+        self.assertFalse(validate_project(self.root, extra_paths=[entry]).issues)
+
+    def test_workflow_entry_only_required_for_managed_skills(self):
+        self.write(".agents/skills/third-party/SKILL.md", "# Unrelated\n")
+        self.assertFalse(validate_project(self.root).issues)
+        self.write(".agents/skills/cache/SKILL.md", "---\nname: cache\n---\n<!-- project-memory-workflow -->\n# Cache\n")
+        self.assertIn("missing-workflow", self.codes(validate_project(self.root)))
+        self.write(".agents/notes/README.md", "[Cache](../skills/cache/SKILL.md)\n")
+        self.assertFalse(validate_project(self.root).issues)
+
+    def test_workflow_marker_inside_an_example_is_not_an_opt_in(self):
+        header = '---\nname: unrelated\ndescription: Examples\n---\n'
+        marker = '<!-- project-memory-workflow -->\n'
+        path = '.agents/skills/unrelated/SKILL.md'
+        self.write(path, header + '# Example\n```markdown\n' + marker + '```\n')
+        self.assertFalse(validate_project(self.root, strict=True).issues)
+        self.write(path, header + '\n' + marker + '# Managed workflow\n')
+        self.assertEqual(self.codes(validate_project(self.root)), {'missing-workflow'})
+
+    def test_lessons_have_their_own_metadata_and_lifecycle(self):
+        self.write("AGENTS.md", "[Notes](.agents/notes/README.md)\n")
+        self.write(".agents/notes/README.md", "| Noise | src | active | [Lesson](lesson-0001-noise.md) |\n")
+        content = ("# Noise\n\nID: lesson-0001\nStatus: active\nVerified: 2026-12-12\nScope: src\n"
+                   "Evidence: Verified test output\nReview-when: upgrade\n\n## 现象\nNoise\n## 原因\nDrift\n## 解决方法\nReset\n")
+        path = self.write(".agents/notes/lesson-0001-noise.md", content)
+        self.assertFalse(validate_project(self.root, strict=True).issues)
+        for old, new, code in (("active", "implemented", "invalid-status"), ("active", "archived", "archive-date"),
+                               ("2026-12-12", "2026-02-30", "invalid-date"), ("Verified:", "Tested:", "missing-metadata")):
+            path.write_text(content.replace(old, new), encoding="utf-8")
+            self.assertIn(code, self.codes(validate_project(self.root)))
+
+    def test_malformed_replacement_link_is_reported_without_crashing(self):
+        self.note(status="superseded", extra="Superseded-by: [bad](https://[invalid)\n")
+        self.assertIn("invalid-link", self.codes(validate_project(self.root)))
+
     def test_invalid_status_and_calendar_date_are_detected(self):
         path = self.note(status="unknown")
         path.write_text(path.read_text(encoding="utf-8").replace("2026-12-12", "2026-02-30"), encoding="utf-8")
@@ -189,6 +321,12 @@ class MemoryChecks(unittest.TestCase):
         before = self.snapshot()
         self.assertFalse(validate_project(self.root).issues)
         self.assertEqual(self.snapshot(), before)
+
+    def test_archived_decision_can_keep_its_replacement_chain(self):
+        self.note(status='archived', extra='Archived: 2026-12-12\nSuperseded-by: [new](adr-0002-example.md)\n')
+        self.note('adr-0002', extra='Supersedes: [old](adr-0001-example.md)\n')
+        self.write('AGENTS.md', '[Notes](.agents/notes/README.md)\nHistory: [old](.agents/notes/adr-0001-example.md)\n')
+        self.assertFalse(validate_project(self.root, strict=True).issues)
 
     def test_replacement_requires_a_reciprocal_link(self):
         self.note(status="superseded", extra="Superseded-by: [new](adr-0002-example.md)\n")

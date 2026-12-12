@@ -12,12 +12,28 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 
-STATUSES = {"proposed", "implemented", "rejected", "superseded", "archived"}
-REQUIRED = ("ID", "Status", "Created", "Scope", "Evidence")
+STATUSES = {"proposed", "accepted", "implemented", "rejected", "superseded", "archived"}
+LESSON_STATUSES = {"active", "archived"}
+WORKFLOW_MARKER = "<!-- project-memory-workflow -->"
+CURRENT_RULE_RE = re.compile(r"现行规则|当前规则|\bcurrent(?: rule)?\s*[:：]", re.IGNORECASE)
+RELATIONS = ("Supersedes", "Superseded-by")
+SECTION_NAMES = {
+    "Problem": ("问题",), "Decision": ("决策", "决定"), "Proposal": ("提案",),
+    "Alternatives considered": ("备选方案", "考虑过的备选方案"), "Consequences": ("后果", "影响"),
+    "Acceptance criteria": ("验收标准",), "Risks": ("风险",),
+    "Symptom": ("现象", "症状"), "Cause": ("原因", "根因"), "Resolution": ("解决方法", "解决方案"),
+}
 FIELD_RE = re.compile(
-    r"^(ID|Status|Created|Updated|Scope|Evidence|Kind|Supersedes|Superseded-by|Archived):[ \t]*(.*)$",
+    r"^(ID|Status|Created|Updated|Verified|Review-when|Scope|Evidence|Kind|Supersedes|Superseded-by|Archived):[ \t]*(.*)$",
     re.MULTILINE,
 )
+
+
+@dataclass
+class Link:
+    target: Path
+    line: int
+    column: int
 
 
 @dataclass
@@ -161,7 +177,7 @@ def validate_project(root, *, strict=False, extra_paths=()):
     if not root.is_dir():
         report.add("project-directory", root, "Project directory does not exist.")
         return report
-    notes_dir, guide_path = root / ".agents/notes", root / ".agents/notes/README.md"
+    notes_dir = root / ".agents/notes"
     paths = {root / "AGENTS.md"} if (root / "AGENTS.md").is_file() else set()
     for directory in (notes_dir, root / ".agents/skills"):
         if directory.is_dir():
@@ -176,7 +192,7 @@ def validate_project(root, *, strict=False, extra_paths=()):
             paths.add(path)
         else:
             report.add("extra-path", path, "Expected a Markdown file or directory.")
-    documents, fields, links = {}, {}, {}
+    documents, links = {}, {}
     for path in sorted(paths):
         try:
             text = path.read_text(encoding="utf-8-sig")
@@ -184,15 +200,9 @@ def validate_project(root, *, strict=False, extra_paths=()):
             report.add("read-file", path, f"Cannot read UTF-8 Markdown: {error.reason if isinstance(error, UnicodeError) else error.strerror}.")
             continue
         documents[path] = text
-        visible = visible_text(text, mask_inline_code=False)
-        fields[path] = {}
-        for match in FIELD_RE.finditer(visible):
-            if match[1] in fields[path]:
-                report.add("duplicate-field", path, f"Duplicate metadata field: {match[1]}.", visible.count("\n", 0, match.start()) + 1)
-            value = match[2].strip()
-            fields[path][match[1]] = value if match[1] in {"Supersedes", "Superseded-by"} else unformat_code(value)
+        visible = visible_text(text)
         links[path] = []
-        for destination, offset in markdown_links(visible_text(text)):
+        for destination, offset in markdown_links(visible):
             line = visible.count("\n", 0, offset) + 1
             if destination is None:
                 report.add("undefined-reference", path, "Markdown reference link has no definition.", line)
@@ -207,7 +217,7 @@ def validate_project(root, *, strict=False, extra_paths=()):
                 continue
             if target is None:
                 continue
-            links[path].append((target, line))
+            links[path].append(Link(target, line, offset - visible.rfind("\n", 0, offset) - 1))
             if not target.exists():
                 report.add("broken-link", path, f"Local target does not exist: {destination}.", line)
             elif fragment and target.suffix.lower() == ".md":
@@ -218,48 +228,123 @@ def validate_project(root, *, strict=False, extra_paths=()):
                 except (OSError, UnicodeError):
                     report.add("read-anchor", path, "Cannot read target to check its heading anchor.", line)
     report.files = len(documents)
-    notes = {}
-    for path, metadata in fields.items():
-        if not path.is_relative_to(notes_dir) or path.name.lower() == "readme.md":
+    records = check_records(notes_dir, documents, report, strict)
+    report.notes = len(records)
+    decisions = {p: m for p, m in records.items() if not is_lesson(p, m)}
+    check_replacements(decisions, report)
+    check_navigation(root, documents, links, records, report, strict)
+    return report
+
+
+def read_metadata(text, *, path=None, report=None):
+    """Read the record header, keeping inline-code values but not examples."""
+    visible = visible_text(text, mask_inline_code=False)
+    header = re.split(r"^ {0,3}#{2,6}[ \t]+", visible, maxsplit=1, flags=re.MULTILINE)[0]
+    metadata = {}
+    for match in FIELD_RE.finditer(header):
+        key, value = match[1], match[2].strip()
+        if key in metadata and report is not None:
+            report.add("duplicate-field", path, f"Duplicate metadata field: {key}.", header.count("\n", 0, match.start()) + 1)
+        metadata[key] = value if key in RELATIONS else unformat_code(value)
+    # Older records may carry a final archive stamp after the body.
+    if metadata.get("Status") == "archived" and "Archived" not in metadata:
+        stamp = re.search(r"^Archived:[ \t]*([^\n]+)\s*\Z", visible, re.MULTILINE)
+        if stamp:
+            metadata["Archived"] = unformat_code(stamp[1])
+    return metadata
+
+
+def is_lesson(path, metadata):
+    return path.name.startswith("lesson-") or metadata.get("ID", "").startswith("lesson-")
+
+
+def record_sections(text):
+    """Return populated sections under canonical names, not example headings."""
+    visible = visible_text(text, mask_inline_code=False)
+    headings = list(re.finditer(r"^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", visible, re.MULTILINE))
+    sections = {}
+    for i, heading in enumerate(headings):
+        end = headings[i + 1].start() if i + 1 < len(headings) else len(text)
+        # A fenced command can be the entire remedy. Only the delimiters are empty.
+        body = re.sub(r"<!--[\s\S]*?-->", "", text[heading.end():end])
+        body = re.sub(r"^ {0,3}(?:`{3,}|~{3,}).*$", "", body, flags=re.MULTILINE).strip()
+        if body:
+            sections[heading[1].strip().casefold()] = body
+    return {name: sections[label] for name, aliases in SECTION_NAMES.items()
+            for label in (name.casefold(), *aliases) if label in sections}
+
+
+def check_sections(path, text, status, lesson, report):
+    sections = record_sections(text)
+    if lesson:
+        required = ["Symptom", "Cause", "Resolution"]
+    else:
+        required = ["Problem", "Alternatives considered", "Consequences"]
+        if status in {"proposed", "accepted"}:
+            required += ["Proposal", "Acceptance criteria", "Risks"]
+        elif status not in {"rejected", "archived"} or "Proposal" not in sections:
+            required.append("Decision")
+    missing = [name for name in required if name not in sections]
+    if missing:
+        report.add("missing-section", path, "Missing or empty sections: " + ", ".join(missing) + ".")
+
+
+def check_records(notes_dir, documents, report, strict):
+    records, identities = {}, {}
+    for path, text in documents.items():
+        if not path.is_relative_to(notes_dir) or path.name.lower() in {"readme.md", "maintenance.md"}:
             continue
-        legacy_location = any(part in STATUSES for part in path.relative_to(notes_dir).parts[:-1])
-        if metadata or path.name.startswith("adr-") or legacy_location:
-            notes[path] = metadata
-    report.notes = len(notes)
-    identities = {}
-    for path, metadata in notes.items():
-        legacy_location = any(part in STATUSES for part in path.relative_to(notes_dir).parts[:-1])
-        modern = strict or path.name.startswith("adr-") or (bool(metadata.get("ID")) and not legacy_location)
-        missing = [key for key in REQUIRED if not metadata.get(key)]
+        legacy = [part for part in path.relative_to(notes_dir).parts[:-1] if part in STATUSES]
+        named = path.name.startswith(("adr-", "lesson-"))
+        if not (named or legacy or read_metadata(text).get("ID", "").startswith(("adr-", "lesson-"))):
+            continue
+        metadata = read_metadata(text, path=path, report=report)
+        identity, status = metadata.get("ID"), metadata.get("Status")
+        records[path] = metadata
+        lesson = is_lesson(path, metadata)
+        level = "error" if strict or named or not legacy else "warning"
+        required = ("ID", "Status", "Verified" if lesson else "Created", "Scope", "Evidence")
+        missing = [key for key in required if not metadata.get(key)]
         if missing:
-            report.add("missing-metadata", path, "Missing fields: " + ", ".join(missing) + ".", level="error" if modern else "warning")
-        identity = metadata.get("ID")
+            report.add("missing-metadata", path, "Missing fields: " + ", ".join(missing) + ".", level=level)
         if identity:
-            if not re.fullmatch(r"adr-\d{4,}", identity) or int(identity[4:]) == 0:
-                report.add("invalid-id", path, "Expected a nonzero ID such as adr-0001.")
+            prefix = "lesson" if lesson else "adr"
+            if not re.fullmatch(prefix + r"-[0-9]{4,}", identity) or not identity.split("-")[-1].strip("0"):
+                report.add("invalid-id", path, f"Expected a nonzero ID such as {prefix}-0001.")
+            if named and not path.stem.startswith(identity + "-"):
+                report.add("id-filename", path, "Record filename must start with its ID followed by a hyphen.")
             if identity in identities:
                 report.add("duplicate-id", path, f"ID also used by {identities[identity].name}.")
             identities[identity] = path
-        status = metadata.get("Status")
-        if status and status not in STATUSES:
-            report.add("invalid-status", path, "Unknown decision status.", level="error" if modern else "warning")
-        for key in ("Created", "Updated", "Archived"):
+        if status and status not in (LESSON_STATUSES if lesson else STATUSES):
+            report.add("invalid-status", path, "Unknown record status.", level=level)
+        for key in ("Created", "Updated", "Verified", "Archived"):
             if metadata.get(key) and not valid_date(metadata[key]):
                 report.add("invalid-date", path, f"{key} must be a valid YYYY-MM-DD date.")
         if status == "archived" and not metadata.get("Archived"):
-            report.add("archive-date", path, "Archived records need an Archived date.", level="error" if modern else "warning")
-        legacy_statuses = [part for part in path.relative_to(notes_dir).parts[:-1] if part in STATUSES]
-        if legacy_statuses and status and not identity and legacy_statuses[0] != status:
+            report.add("archive-date", path, "Archived records need an Archived date.", level=level)
+        if legacy and status and not identity and legacy[0] != status:
             report.add("directory-status", path, "Legacy lifecycle directory and Status disagree.")
+        if lesson and any(key in metadata for key in RELATIONS):
+            report.add("lesson-replacement", path, "Only decisions may declare replacement relationships.")
+        if strict:
+            check_sections(path, text, status, lesson, report)
+    return records
+
+
+def check_replacements(notes, report):
     relationships = {}
     for path, metadata in notes.items():
         relationships[path] = {}
-        for key in ("Supersedes", "Superseded-by"):
+        for key in RELATIONS:
             targets = []
             for destination, _ in markdown_links(visible_text(metadata.get(key, ""))):
                 if destination is None:
                     continue
-                target, _, absolute = local_target(path, destination)
+                try:
+                    target, _, absolute = local_target(path, destination)
+                except ValueError:  # Already reported by the document link check.
+                    continue
                 if target is not None and not absolute:
                     targets.append(target)
             relationships[path][key] = targets
@@ -277,7 +362,7 @@ def validate_project(root, *, strict=False, extra_paths=()):
         for target in relation["Superseded-by"]:
             if target in notes:
                 if notes[target].get("Status") not in {"implemented", "superseded", "archived"}:
-                    report.add("unimplemented-successor", path, "A proposed or rejected successor cannot replace a current decision.")
+                    report.add("unimplemented-successor", path, "A successor must have been implemented.")
                 if path not in relationships[target]["Supersedes"]:
                     report.add("replacement-backlink", path, "Successor must link back with Supersedes.")
         for target in relation["Supersedes"]:
@@ -296,37 +381,97 @@ def validate_project(root, *, strict=False, extra_paths=()):
                 break
             current = following[0]
         done.update(trail)
-    indexed = {target for target, _ in links.get(guide_path, [])}
-    for path, metadata in notes.items():
-        if path not in indexed:
-            report.add("missing-index", path, "No link from the project notes guide.", level="error" if strict or metadata.get("ID") else "warning")
-    if guide_path in documents:
-        guide_lines = visible_text(documents[guide_path], mask_inline_code=False).splitlines()
-        status_columns, status_column = {}, None
-        for number, row in enumerate(guide_lines, 1):
-            if not row.lstrip().startswith("|"):
-                status_column = None
+
+
+def check_index(index, text, links, records, report, strict):
+    """Only the primary record in a row owns its status. Follow-up links are navigation."""
+    by_line, indexed = {}, set()
+    for link in links:
+        if link.target in records:
+            by_line.setdefault(link.line, []).append(link)
+    status_col = record_col = None
+    masked_rows = visible_text(text).splitlines()
+    for number, row in enumerate(visible_text(text, mask_inline_code=False).splitlines(), 1):
+        separators = [m.start() for m in re.finditer(r"(?<!\\)\|", masked_rows[number - 1])]
+        if not separators:
+            status_col = record_col = None
+            continue
+        boundaries = [-1, *separators, len(row)]
+        cells = [unformat_code(row[a+1:b]) for a, b in zip(boundaries, boundaries[1:])]
+        headers = [i for i, value in enumerate(cells) if value.casefold() in {"status", "状态"}]
+        if headers and number not in by_line:
+            status_col = headers[0]
+            record_col = next((i for i, value in enumerate(cells) if value.casefold() in {"record", "记录"}), None)
+            continue
+        if number not in by_line:
+            continue
+        if status_col is None:
+            # Legacy tables without a header must still have a recognizable status cell.
+            state = next((value for value in cells if value in STATUSES | LESSON_STATUSES), None)
+            if state is None:
                 continue
-            cells = [unformat_code(cell) for cell in row.strip().strip("|").split("|")]
-            headers = [index for index, cell in enumerate(cells) if cell.lower() in {"status", "状态"}]
-            if headers:
-                status_column = headers[0]
-            elif status_column is not None and status_column < len(cells):
-                status_columns[number] = cells[status_column]
-        for target, line in links[guide_path]:
-            if target in notes and guide_lines[line - 1].lstrip().startswith("|"):
-                states = [unformat_code(cell) for cell in guide_lines[line - 1].strip().strip("|").split("|")]
-                expected = notes[target].get("Status")
-                mismatched = expected and ((line in status_columns and status_columns[line] != expected) or (line not in status_columns and any(state in STATUSES for state in states) and expected not in states))
-                if mismatched:
-                    report.add("index-status", guide_path, "Index status disagrees with the linked record.", line)
-    return report
+        else:
+            state = cells[status_col] if status_col < len(cells) else ""
+        candidates = [link for link in by_line[number] if record_col is None or
+                      sum(pos < link.column for pos in separators) == record_col]
+        if not candidates:
+            continue
+        target = min(candidates, key=lambda link: link.column).target
+        if target in indexed:
+            report.add("duplicate-index", index, "Record already has a primary index row.", number)
+        indexed.add(target)
+        expected = records[target].get("Status")
+        if expected and state != expected:
+            report.add("index-status", index, "Index status disagrees with the linked record.", number)
+    for path, metadata in records.items():
+        if path not in indexed:
+            report.add("missing-index", path, "No primary index row for this record.",
+                       level="error" if strict or metadata.get("ID") else "warning")
+
+
+def workflow_frontmatter(text):
+    """Only the first nonblank body line opts a skill into project memory."""
+    header = re.match(r"---[ \t]*\n(.*?)^---[ \t]*\n", text, re.MULTILINE | re.DOTALL)
+    if header and text[header.end():].lstrip().partition("\n")[0].rstrip() == WORKFLOW_MARKER:
+        return header[1]
+    return None
+
+
+def check_navigation(root, documents, links, records, report, strict):
+    index = root / ".agents/notes/README.md"
+    guide = index.with_name("MAINTENANCE.md")
+    text = documents.get(index, "")
+    check_index(index, text, links.get(index, []), records, report, strict)
+    targets = {link.target for link in links.get(index, [])}
+    entries = [path for path in documents if path.name == "AGENTS.md" and path.is_relative_to(root)]
+    schema3 = re.search(r"^Memory-Schema:[ \t]*3[ \t]*$", visible_text(text), re.MULTILINE)
+    if schema3 and (guide not in documents or guide not in targets):
+        report.add("missing-guide", index, "The index must link to MAINTENANCE.md.")
+    if schema3 or (strict and (records or index in documents)):
+        if not any(link.target == index for entry in entries for link in links[entry]):
+            report.add("missing-entry", index, "Link the index from AGENTS.md. Include scoped guides with --markdown.")
+    for path in entries:
+        lines = visible_text(documents[path]).splitlines()
+        for link in links[path]:
+            record = records.get(link.target)
+            if not record or record.get("Status") in {"implemented", "active"}:
+                continue
+            line = lines[link.line - 1]
+            current = CURRENT_RULE_RE.search(line)
+            if not current and re.search(r"历史|旧版|\b(?:history|historical)\b", line, re.IGNORECASE):
+                continue
+            report.add("stale-rule", path, f"Check reference to {link.target.name} ({record.get('Status')}).",
+                       link.line, "error" if current else "warning")
+    for path, content in documents.items():
+        if path.name == "SKILL.md" and path.parent.parent == root / ".agents/skills" and path not in targets:
+            if workflow_frontmatter(content) is not None:
+                report.add("missing-workflow", path, "Managed workflow needs a link from the memory index.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", nargs="?", default=".", help="Project root; never initialized or modified.")
-    parser.add_argument("--strict", action="store_true", help="Require current metadata for legacy decision records too.")
+    parser.add_argument("--strict", action="store_true", help="Require complete record sections, metadata and project navigation.")
     parser.add_argument("--markdown", action="append", default=[], help="Also check a Markdown file/directory; may be repeated.")
     parser.add_argument("--json", action="store_true", help="Print machine-readable results.")
     args = parser.parse_args()
@@ -337,7 +482,7 @@ def main():
         for issue in report.issues:
             print(f"{issue.level.upper()} {issue.path}:{issue.line} [{issue.code}] {issue.message}")
         warnings = sum(issue.level == "warning" for issue in report.issues)
-        print(f"Checked {report.files} Markdown files and {report.notes} decision records: {len(report.errors)} errors, {warnings} warnings.")
+        print(f"Checked {report.files} Markdown files and {report.notes} memory records: {len(report.errors)} errors, {warnings} warnings.")
     return 1 if report.errors else 0
 
 
